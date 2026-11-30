@@ -62,6 +62,7 @@ query GetObservationBySequentialId($sequentialId: Int!, $nextToken: String) {{
     items {{
       id
       sequentialId
+      deletedAt
       editorGroups{extra}
     }}
     nextToken
@@ -115,6 +116,7 @@ query ListObservationsForMediaCheck($nextToken: String) {
     items {
       id
       sequentialId
+      deletedAt
       media(limit: 1) {
         items {
           id
@@ -129,6 +131,13 @@ query ListObservationsForMediaCheck($nextToken: String) {
 
 def _editor_groups(item: Dict[str, Any]) -> List[str]:
     return [group for group in item.get("editorGroups") or [] if group]
+
+
+def _is_id_conflict(error: GraphQLError) -> bool:
+    return any(
+        str(e.get("errorType", "")).endswith("ConditionalCheckFailedException")
+        for e in error.errors
+    )
 
 
 class GraphQLClient:
@@ -280,36 +289,18 @@ class GraphQLClient:
     def get_observation_by_sequential_id(
         self, sequential_id: int, discriminator_field: Optional[str] = None
     ) -> Optional[Observation]:
-        query = _build_observation_query(discriminator_field)
-        next_token: Optional[str] = None
-
-        while True:
-            variables: Dict[str, Any] = {"sequentialId": sequential_id}
-            if next_token:
-                variables["nextToken"] = next_token
-
-            data = self._execute(
-                query,
-                variables=variables,
+        matches = self.get_all_observations_by_sequential_id(
+            sequential_id, discriminator_field
+        )
+        if len(matches) > 1:
+            # sequentialId is not unique, and picking one could link the file to
+            # the wrong record or store it under the wrong team.
+            raise GraphQLError(
+                f"Ambiguous match: {len(matches)} observations have "
+                f"sequential_id={sequential_id}",
                 operation="GetObservationBySequentialId",
             )
-
-            list_data = data.get("listObservations", {})
-            items = list_data.get("items", [])
-            if items:
-                item = items[0]
-                return Observation(
-                    id=item["id"],
-                    sequential_id=item["sequentialId"],
-                    discriminator_value=(
-                        item.get(discriminator_field) if discriminator_field else None
-                    ),
-                    editor_groups=_editor_groups(item),
-                )
-
-            next_token = list_data.get("nextToken")
-            if not next_token:
-                return None
+        return matches[0] if matches else None
 
     def get_all_observations_by_sequential_id(
         self, sequential_id: int, discriminator_field: Optional[str] = None
@@ -331,6 +322,9 @@ class GraphQLClient:
 
             list_data = data.get("listObservations", {})
             for item in list_data.get("items", []):
+                # Soft-deleted observations are hidden by the app.
+                if item.get("deletedAt"):
+                    continue
                 results.append(
                     Observation(
                         id=item["id"],
@@ -376,7 +370,7 @@ class GraphQLClient:
             list_data = data.get("listObservations", {})
             for item in list_data.get("items", []):
                 media_items = item.get("media", {}).get("items", [])
-                if not media_items:
+                if not media_items and not item.get("deletedAt"):
                     results.append(
                         Observation(id=item["id"], sequential_id=item["sequentialId"])
                     )
@@ -392,6 +386,7 @@ class GraphQLClient:
         media_type: MediaType,
         is_public: bool = False,
         editor_groups: Optional[List[str]] = None,
+        media_id: Optional[str] = None,
     ) -> Media:
         media_input: Dict[str, Any] = {
             "url": url,
@@ -401,11 +396,25 @@ class GraphQLClient:
         }
         if editor_groups:
             media_input["editorGroups"] = editor_groups
-        data = self._execute(
-            _MUTATION_CREATE_MEDIA,
-            variables={"input": media_input},
-            operation="CreateMedia",
-        )
+        if media_id:
+            media_input["id"] = media_id
+        try:
+            data = self._execute(
+                _MUTATION_CREATE_MEDIA,
+                variables={"input": media_input},
+                operation="CreateMedia",
+            )
+        except GraphQLError as e:
+            if not (media_id and _is_id_conflict(e)):
+                raise
+            # An earlier attempt created the record but its response was lost.
+            return Media(
+                id=media_id,
+                url=url,
+                observation_id=observation_id,
+                type=media_type,
+                is_available_for_public_use=is_public,
+            )
 
         item = data.get("createMedia", {})
         return Media(

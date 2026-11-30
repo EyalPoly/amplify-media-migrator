@@ -3,6 +3,7 @@ import concurrent.futures
 import logging
 import random
 import threading
+import uuid
 from typing import Callable, Dict, List, Optional
 
 from ..auth.token_manager import CognitoTokenManager
@@ -521,6 +522,15 @@ class MigrationEngine:
             self._reporter.on_file_done(file.id, FileStatus.ORPHAN)
             return
 
+        # PARTIAL is retried on later runs, which links observations added since.
+        missing_ids = [
+            seq_id for seq_id in parsed.sequential_ids if seq_id not in observations
+        ]
+        missing_error = (
+            f"No observation for sequential IDs: {missing_ids}" if missing_ids else None
+        )
+        linked_status = FileStatus.PARTIAL if missing_ids else FileStatus.COMPLETED
+
         team_slugs = {obs.team_slug for obs in observations.values()}
         if None in team_slugs:
             self._mark_failed(
@@ -551,12 +561,13 @@ class MigrationEngine:
             self._progress.update_file(
                 file_id=file.id,
                 filename=file.name,
-                status=FileStatus.COMPLETED,
+                status=linked_status,
                 sequential_ids=parsed.sequential_ids,
                 observation_ids=[obs.id for obs in observations.values()],
                 s3_url=s3_url,
+                error=missing_error,
             )
-            self._reporter.on_file_done(file.id, FileStatus.COMPLETED)
+            self._reporter.on_file_done(file.id, linked_status)
             return
 
         stored = self._progress.get_file(file.id)
@@ -568,20 +579,24 @@ class MigrationEngine:
         except AuthenticationError:
             raise
         except MigratorError as e:
-            logger.warning("Duplicate check failed for %s: %s", file.name, e)
+            # Creating records without this check could duplicate existing ones.
+            self._mark_failed(file, parsed, f"Duplicate check failed: {e}")
+            return
 
         target_obs_ids = {obs.id for obs in observations.values()}
         if target_obs_ids <= already_linked:
             self._progress.update_file(
                 file_id=file.id,
                 filename=file.name,
-                status=FileStatus.COMPLETED,
+                status=linked_status,
                 sequential_ids=parsed.sequential_ids,
                 observation_ids=[obs.id for obs in observations.values()],
                 s3_url=s3_url,
+                error=missing_error,
             )
-            self._uploaded_urls.add(s3_url)
-            self._reporter.on_file_done(file.id, FileStatus.COMPLETED)
+            if not missing_ids:
+                self._uploaded_urls.add(s3_url)
+            self._reporter.on_file_done(file.id, linked_status)
             return
 
         if dry_run:
@@ -688,6 +703,7 @@ class MigrationEngine:
                     media_type,
                     self._default_media_public,
                     obs.editor_groups,
+                    self._media_record_id(file.id, obs.id),
                 )
                 media_ids.append(media.id)
                 observation_ids.append(obs.id)
@@ -702,16 +718,20 @@ class MigrationEngine:
                 )
                 failed_seq_ids.append(seq_id)
 
+        error: Optional[str]
         if not observation_ids:
             status = FileStatus.FAILED
             error = "Failed to create any Media records"
         elif failed_seq_ids:
             status = FileStatus.PARTIAL
             error = f"Failed for sequential IDs: {failed_seq_ids}"
+            if missing_error:
+                error = f"{error}; {missing_error}"
         else:
-            status = FileStatus.COMPLETED
-            error = None
-            self._uploaded_urls.add(s3_url)
+            status = linked_status
+            error = missing_error
+            if not missing_ids:
+                self._uploaded_urls.add(s3_url)
 
         self._progress.update_file(
             file_id=file.id,
@@ -948,6 +968,7 @@ class MigrationEngine:
         media_type: MediaType,
         is_public: bool,
         editor_groups: Optional[List[str]] = None,
+        media_id: Optional[str] = None,
     ) -> Media:
         last_error: Optional[MigratorError] = None
         for attempt in range(self._retry_attempts):
@@ -959,6 +980,7 @@ class MigrationEngine:
                     media_type,
                     is_public,
                     editor_groups,
+                    media_id,
                 )
             except RateLimitError as e:
                 last_error = e
@@ -995,6 +1017,12 @@ class MigrationEngine:
             f"create_media failed after {self._retry_attempts} attempts",
             operation="CreateMedia",
         )
+
+    @staticmethod
+    def _media_record_id(file_id: str, observation_id: str) -> str:
+        # Stable across retries and reruns, so AppSync rejects a second create.
+        name = f"amplify-media-migrator:{file_id}:{observation_id}"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, name))
 
     def _mark_failed(self, file: DriveFile, parsed: ParsedFilename, error: str) -> None:
         self._progress.update_file(

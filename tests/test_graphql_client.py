@@ -44,6 +44,15 @@ def _make_response(
     return resp
 
 
+DELETED_AT = "2026-10-01T00:00:00.000Z"
+
+
+def _observation_page(*items: dict, next_token: str = None) -> dict:
+    return {
+        "data": {"listObservations": {"items": list(items), "nextToken": next_token}}
+    }
+
+
 class TestInit:
     def test_stores_endpoint(self) -> None:
         client = GraphQLClient(API_ENDPOINT)
@@ -253,26 +262,80 @@ class TestGetObservationBySequentialId:
         assert result is None
 
     @patch("requests.Session.post")
-    def test_returns_first_when_multiple(
+    def test_raises_when_multiple_live_observations(
         self, mock_post: MagicMock, connected_client: GraphQLClient
     ) -> None:
         mock_post.return_value = _make_response(
-            json_data={
-                "data": {
-                    "listObservations": {
-                        "items": [
-                            {"id": "obs-1", "sequentialId": 100},
-                            {"id": "obs-2", "sequentialId": 100},
-                        ]
-                    }
-                }
-            }
+            json_data=_observation_page(
+                {"id": "obs-1", "sequentialId": 100},
+                {"id": "obs-2", "sequentialId": 100},
+            )
+        )
+
+        with pytest.raises(GraphQLError, match="2 observations"):
+            connected_client.get_observation_by_sequential_id(100)
+
+    @patch("requests.Session.post")
+    def test_raises_when_live_observations_are_on_different_pages(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.side_effect = [
+            _make_response(
+                json_data=_observation_page(
+                    {"id": "obs-1", "sequentialId": 100}, next_token="token-2"
+                )
+            ),
+            _make_response(
+                json_data=_observation_page({"id": "obs-2", "sequentialId": 100})
+            ),
+        ]
+
+        with pytest.raises(GraphQLError, match="2 observations"):
+            connected_client.get_observation_by_sequential_id(100)
+
+    @patch("requests.Session.post")
+    def test_skips_soft_deleted_observation(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data=_observation_page(
+                {"id": "gone", "sequentialId": 100, "deletedAt": DELETED_AT},
+                {"id": "live", "sequentialId": 100, "deletedAt": None},
+            )
         )
 
         result = connected_client.get_observation_by_sequential_id(100)
 
         assert result is not None
-        assert result.id == "obs-1"
+        assert result.id == "live"
+        assert "deletedAt" in mock_post.call_args.kwargs["json"]["query"]
+
+    @patch("requests.Session.post")
+    def test_returns_none_when_only_match_is_soft_deleted(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data=_observation_page(
+                {"id": "gone", "sequentialId": 100, "deletedAt": DELETED_AT}
+            )
+        )
+
+        assert connected_client.get_observation_by_sequential_id(100) is None
+
+    @patch("requests.Session.post")
+    def test_get_all_excludes_soft_deleted(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data=_observation_page(
+                {"id": "gone", "sequentialId": 100, "deletedAt": DELETED_AT},
+                {"id": "live", "sequentialId": 100},
+            )
+        )
+
+        result = connected_client.get_all_observations_by_sequential_id(100)
+
+        assert [obs.id for obs in result] == ["live"]
 
     @patch("requests.Session.post")
     def test_paginates_to_find_observation(
@@ -495,6 +558,91 @@ class TestListObservationsWithoutMedia:
         result = connected_client.list_observations_without_media()
 
         assert result == []
+
+
+class TestListObservationsWithoutMediaSoftDelete:
+    @patch("requests.Session.post")
+    def test_excludes_soft_deleted(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data=_observation_page(
+                {
+                    "id": "gone",
+                    "sequentialId": 1,
+                    "deletedAt": DELETED_AT,
+                    "media": {"items": []},
+                },
+                {"id": "live", "sequentialId": 2, "media": {"items": []}},
+            )
+        )
+
+        result = connected_client.list_observations_without_media()
+
+        assert [obs.id for obs in result] == ["live"]
+        assert "deletedAt" in mock_post.call_args.kwargs["json"]["query"]
+
+
+class TestCreateMediaWithFixedId:
+    CONFLICT = {
+        "errorType": "DynamoDB:ConditionalCheckFailedException",
+        "message": "The conditional request failed",
+    }
+
+    @patch("requests.Session.post")
+    def test_sends_id(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data={
+                "data": {
+                    "createMedia": {
+                        "id": "fixed-id",
+                        "url": "media/ISRAEL/1.jpg",
+                        "observationId": "obs-1",
+                        "type": "PHOTO",
+                        "isAvailableForPublicUse": False,
+                    }
+                }
+            }
+        )
+
+        connected_client.create_media(
+            "media/ISRAEL/1.jpg", "obs-1", MediaType.IMAGE, media_id="fixed-id"
+        )
+
+        sent = mock_post.call_args.kwargs["json"]["variables"]["input"]
+        assert sent["id"] == "fixed-id"
+
+    @patch("requests.Session.post")
+    def test_existing_record_with_same_id_counts_as_created(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data={"data": {"createMedia": None}, "errors": [self.CONFLICT]}
+        )
+
+        media = connected_client.create_media(
+            "media/ISRAEL/1.jpg", "obs-1", MediaType.IMAGE, media_id="fixed-id"
+        )
+
+        assert media.id == "fixed-id"
+        assert media.observation_id == "obs-1"
+
+    @patch("requests.Session.post")
+    def test_other_errors_still_raise(
+        self, mock_post: MagicMock, connected_client: GraphQLClient
+    ) -> None:
+        mock_post.return_value = _make_response(
+            json_data={
+                "errors": [{"errorType": "Unauthorized", "message": "Not Authorized"}]
+            }
+        )
+
+        with pytest.raises(GraphQLError):
+            connected_client.create_media(
+                "media/ISRAEL/1.jpg", "obs-1", MediaType.IMAGE, media_id="fixed-id"
+            )
 
 
 class TestObservationTeamSlug:
