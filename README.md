@@ -174,6 +174,9 @@ them after the Observations exist in the database:
 amplify-media-migrator migrate --folder-id FOLDER_ID --retry-orphans
 ```
 
+A range file with a missing Observation (e.g. `6000-6001.jpg` without 6001) is linked to the
+ones that exist and marked `partial`, so a later run links the rest once they are added.
+
 Use `--dry-run` to validate without downloading or uploading.
 
 Like `scan`, `migrate` recurses into subfolders by default; pass
@@ -261,7 +264,11 @@ gets the observation's `editorGroups`.
 
 A file is marked `failed` (with the reason in its error) when one of its observations has no
 team, or when its observations belong to different teams, since one object can only live under
-one team's prefix.
+one team's prefix. It is also marked `failed` when more than one Observation has its
+`sequentialId`, or when the check for existing `Media` records fails.
+
+Soft-deleted Observations are ignored. Each `Media` record gets an ID derived from the Drive
+file and the Observation, so retrying or re-running does not create it twice.
 
 ### Prefix-based disambiguation (reused sequentialId)
 
@@ -288,8 +295,8 @@ The config is global and sticky: every `migrate` run applies it until you change
 Files are never renamed — the prefix is read, not changed, and the original filename is kept in the
 S3 key. A prefix not present in `prefixes` produces an orphan (visible), never a silent mis-link.
 Only a single leading letter directly followed by digits is treated as a prefix (`E5.jpg`); names
-like `final2.jpg` are unaffected. When `enabled` is false, linking uses the first observation found
-for a `sequentialId` (legacy behaviour).
+like `final2.jpg` are unaffected. When `enabled` is false, a `sequentialId` shared by several
+observations marks the file `failed`.
 
 ## CLI Reference
 

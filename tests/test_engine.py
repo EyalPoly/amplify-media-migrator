@@ -231,6 +231,7 @@ class TestProcessFileSingle:
             MediaType.IMAGE,
             False,
             ISRAEL_GROUPS,
+            ANY,
         )
 
         fp = progress.files["f1"]
@@ -265,6 +266,7 @@ class TestProcessFileSingle:
             MediaType.VIDEO,
             False,
             ISRAEL_GROUPS,
+            ANY,
         )
 
 
@@ -419,8 +421,116 @@ class TestProcessFileRange:
         asyncio.run(engine.process_file(file))
 
         fp = progress.files["f1"]
-        assert fp.status == FileStatus.COMPLETED
+        assert fp.status == FileStatus.PARTIAL
+        assert fp.error == "No observation for sequential IDs: [6001]"
         assert fp.media_ids == ["m-a"]
+        assert fp.observation_ids == ["obs-a"]
+
+    def test_partial_when_found_observations_are_already_linked(
+        self,
+        engine: MigrationEngine,
+        drive_client: MagicMock,
+        graphql_client: MagicMock,
+        progress: ProgressTracker,
+    ) -> None:
+        progress.load("folder-1")
+        file = _drive_file("f1", "6000-6001.jpg")
+        graphql_client.get_observations_by_sequential_ids.return_value = {
+            6000: _observation("obs-a", 6000)
+        }
+        graphql_client.get_media_observation_ids_by_url.return_value = {"obs-a"}
+
+        asyncio.run(engine.process_file(file))
+
+        drive_client.download_file.assert_not_called()
+        fp = progress.files["f1"]
+        assert fp.status == FileStatus.PARTIAL
+        assert fp.error == "No observation for sequential IDs: [6001]"
+
+    def test_partial_when_url_is_cached(
+        self,
+        engine: MigrationEngine,
+        graphql_client: MagicMock,
+        progress: ProgressTracker,
+    ) -> None:
+        progress.load("folder-1")
+        file = _drive_file("f1", "6000-6001.jpg")
+        graphql_client.get_observations_by_sequential_ids.return_value = {
+            6000: _observation("obs-a", 6000)
+        }
+        engine._uploaded_urls.add("media/ISRAEL/6000-6001.jpg")
+
+        asyncio.run(engine.process_file(file))
+
+        fp = progress.files["f1"]
+        assert fp.status == FileStatus.PARTIAL
+        assert fp.error == "No observation for sequential IDs: [6001]"
+
+
+class TestMediaRecordId:
+    def _run(
+        self,
+        engine: MigrationEngine,
+        graphql_client: MagicMock,
+        drive_client: MagicMock,
+        file: DriveFile,
+    ) -> list:
+        graphql_client.create_media.reset_mock()
+        drive_client.download_file.return_value = b"data"
+        asyncio.run(engine.process_file(file))
+        return [c.args[5] for c in graphql_client.create_media.call_args_list]
+
+    def test_same_file_and_observation_always_get_the_same_id(
+        self,
+        engine: MigrationEngine,
+        drive_client: MagicMock,
+        graphql_client: MagicMock,
+        progress: ProgressTracker,
+    ) -> None:
+        progress.load("folder-1")
+        graphql_client.get_observations_by_sequential_ids.return_value = {
+            6000: _observation("obs-a", 6000),
+            6001: _observation("obs-b", 6001),
+        }
+        graphql_client.create_media.return_value = _media("m-1")
+        first = _drive_file("f1", "6000-6001.jpg")
+
+        ids = self._run(engine, graphql_client, drive_client, first)
+        progress.files.clear()
+        engine._uploaded_urls.clear()
+        again = self._run(engine, graphql_client, drive_client, first)
+        engine._uploaded_urls.clear()
+        other_file = self._run(
+            engine,
+            graphql_client,
+            drive_client,
+            _drive_file("f2", "6000-6001.jpg"),
+        )
+
+        assert ids == again
+        assert len(set(ids)) == 2
+        assert not set(ids) & set(other_file)
+
+    def test_retry_reuses_the_id(
+        self,
+        engine: MigrationEngine,
+        drive_client: MagicMock,
+        graphql_client: MagicMock,
+        progress: ProgressTracker,
+    ) -> None:
+        progress.load("folder-1")
+        graphql_client.get_observations_by_sequential_ids.return_value = {
+            6602: _observation("obs-1", 6602)
+        }
+        graphql_client.create_media.side_effect = [
+            GraphQLError("timed out", operation="CreateMedia", is_retryable=True),
+            _media("m-1"),
+        ]
+
+        ids = self._run(engine, graphql_client, drive_client, _drive_file())
+
+        assert len(ids) == 2
+        assert ids[0] == ids[1]
 
 
 class TestProcessFileInvalid:
@@ -563,7 +673,7 @@ class TestResumeIdempotency:
         assert fp.status == FileStatus.COMPLETED
         assert set(fp.observation_ids) == {"obs-1000", "obs-1001"}
 
-    def test_partial_resume_no_duplicate_when_dedup_query_fails(
+    def test_partial_resume_fails_and_keeps_links_when_dedup_query_fails(
         self,
         engine: MigrationEngine,
         drive_client: MagicMock,
@@ -597,9 +707,11 @@ class TestResumeIdempotency:
 
         asyncio.run(engine.process_file(file))
 
-        graphql_client.create_media.assert_called_once()
-        assert graphql_client.create_media.call_args.args[1] == "obs-1001"
-        assert progress.files["f1"].status == FileStatus.COMPLETED
+        graphql_client.create_media.assert_not_called()
+        fp = progress.files["f1"]
+        assert fp.status == FileStatus.FAILED
+        assert fp.observation_ids == ["obs-1000"]
+        assert fp.media_ids == ["m-1000"]
 
     def test_all_observations_already_linked_completes_without_upload(
         self,
@@ -763,6 +875,7 @@ class TestTeamScoping:
             MediaType.IMAGE,
             False,
             ["GREECE_USER", "GREECE_ADMIN"],
+            ANY,
         )
         assert progress.files["f1"].s3_url == "media/GREECE/6602.jpg"
 
@@ -2082,9 +2195,10 @@ class TestEdgeCases:
             MediaType.IMAGE,
             True,
             ISRAEL_GROUPS,
+            ANY,
         )
 
-    def test_duplicate_check_query_error_falls_through(
+    def test_duplicate_check_query_error_fails_the_file(
         self,
         engine: MigrationEngine,
         drive_client: MagicMock,
@@ -2092,7 +2206,6 @@ class TestEdgeCases:
         graphql_client: MagicMock,
         progress: ProgressTracker,
     ) -> None:
-        """When skip-existing check fails with non-auth error, proceed with migration."""
         progress.load("folder-1")
         file = _drive_file("f1", "6602.jpg")
         obs = _observation("obs-1", 6602)
@@ -2101,15 +2214,15 @@ class TestEdgeCases:
         graphql_client.get_media_observation_ids_by_url.side_effect = GraphQLError(
             "Server error", operation="GetMediaByUrl"
         )
-        drive_client.download_file.return_value = b"data"
-        storage_client.upload_file.return_value = "https://bucket/media/obs-1/6602.jpg"
-        graphql_client.create_media.return_value = _media("m-1")
 
         asyncio.run(engine.process_file(file))
 
-        drive_client.download_file.assert_called_once()
-        graphql_client.create_media.assert_called_once()
-        assert progress.files["f1"].status == FileStatus.COMPLETED
+        drive_client.download_file.assert_not_called()
+        storage_client.upload_file.assert_not_called()
+        graphql_client.create_media.assert_not_called()
+        fp = progress.files["f1"]
+        assert fp.status == FileStatus.FAILED
+        assert "Duplicate check failed" in (fp.error or "")
 
     def test_duplicate_check_auth_error_propagates(
         self,
